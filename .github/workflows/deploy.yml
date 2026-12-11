@@ -18,7 +18,7 @@ jobs:
     name: ${{ github.event_name == 'push' && 'Deployment' || 'Test deployment' }}
     runs-on: ubuntu-latest
     outputs:
-      captured_urls: ${{ steps.deploy.outputs.urls }}
+      has_urls: ${{ steps.deploy.outputs.has_urls }}
       warnings: ${{ steps.deploy.outputs.warnings }}
     env:
       DEPLOY_SERVER: 193.2.72.46
@@ -57,11 +57,16 @@ jobs:
 
           # Prepare URLs for job check-links
           SITE="${{ inputs.site_url }}"
-          # grep finds links, sed replaces prefix, tr flattens,
-          # xargs trims the result if there are not results and tr adds a trailing space
+          # grep finds links, sed replaces prefix
           # || true is necessary because grep return exit code 1 when it finds nothing
-          URLS=$(grep '^#LINK#' full_output.txt | sed "s|^#LINK#|$SITE|" | tr '\n' ' ' | xargs || true)
-          echo "urls=$URLS" >> $GITHUB_OUTPUT
+          grep '^#LINK#' full_output.txt |
+            sed 's/^#LINK#//' > captured-urls.txt || true
+
+          if [ -s captured-urls.txt ]; then
+            echo "has_urls=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_urls=false" >> "$GITHUB_OUTPUT"
+          fi
 
           awk '/\*\*START_SUMMARY\*\*/ { found=1; next }
                /\*\*END_SUMMARY\*\*/ { found=0; exit }
@@ -82,13 +87,22 @@ jobs:
 
           grep -v '^#LINK#' full_output.txt || true
 
+      - name: Upload captured URLs
+        if: steps.deploy.outputs.has_urls == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: captured-urls
+          path: captured-urls.txt
+          if-no-files-found: error
+          retention-days: 1
+
   check-links:
     name: Broken links che
     needs: deploy
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && needs.deploy.outputs.captured_urls != ''
+    if: github.event_name == 'push' && needs.deploy.outputs.has_urls == 'true'
     env:
-          SSH_KEY_SECRET: ${{ secrets.SSH_KEY }}
+      SSH_KEY_SECRET: ${{ secrets.SSH_KEY }}
 
     steps:
       - name: Checkout repository
@@ -102,13 +116,16 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install Playwright & Chromium
-        run: |
-          npm install playwright
-          npx playwright install chromium --with-deps
+      - name: Download captured URLs
+        uses: actions/download-artifact@v4
+        with:
+          name: captured-urls
 
       - name: Run Link Checker
-        run: node $GITHUB_WORKSPACE/.github/scripts/check-links.js ${{ needs.deploy.outputs.captured_urls }}
+        env:
+          BASE_URL: ${{ inputs.site_url }}
+        run: |
+          node "$GITHUB_WORKSPACE/.github/scripts/check-links.js" "$BASE_URL" < captured-urls.txt
 
   show-warnings:
     name: Deployment warnings
